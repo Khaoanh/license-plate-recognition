@@ -1,1 +1,23 @@
+# Dữ liệu và trọng số chỉ dùng cục bộ
 *.zip
+*.pt
+*.pth
+*.keras
+*.h5
+models/
+fastapi_model/
+data/
+datasets/
+*.jpg
+*.jpeg
+*.png
+
+# Môi trường và tệp sinh ra
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+node_modules/
