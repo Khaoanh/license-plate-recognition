@@ -1,0 +1,6 @@
+1. Dùng Python >= 3.11
+2. Mở Windows PowerShell 
+3. Nhập cd đường dẫn tới project (ví dụ tôi lưu project ở ổ D thì tôi nhập cd D\:Duankhaipha)
+4. Cài phụ thuộc: python -m pip install -r requirements.txt
+5. Nhập .\chay để chạy chương trình
+6. Chờ chạy xog sẽ có link http://127.0.0.1:8000/ bấm Ctrl + click link để mở ctrinh

@@ -23,12 +23,13 @@ MAX_BYTES = 10 * 1024 * 1024
 MAX_REQUEST_BYTES = MAX_BYTES + 1024 * 1024
 MAX_PIXELS = 20_000_000
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
 def load_models():
-    # All three paths may be configured independently; no weights are loaded at import.
-    model_dir = Path(os.environ.get("ALPR_MODEL_DIR", "models"))
+    default_dir = Path(__file__).resolve().parent.parent / "models"
+    model_dir = Path(os.environ.get("ALPR_MODEL_DIR", default_dir))
     cnn_path = os.environ.get("ALPR_CNN_PATH", str(model_dir / "best_char_cnn.keras"))
     map_path = os.environ.get("ALPR_CLASS_MAP_PATH", str(model_dir / "class_indices.json"))
     yolo_path = os.environ.get("ALPR_YOLO_PATH", str(model_dir / "yolo_plate_detector.pt"))
@@ -36,7 +37,13 @@ def load_models():
 
     with open(map_path, encoding="utf-8") as f:
         class_map = json.load(f)
+    if isinstance(next(iter(class_map.values())), int):        # dạng {"A": 10}
+        class_map = {str(v): k for k, v in class_map.items()}  # đảo thành {"10": "A"}
+    logger.info("class_map: %s", dict(sorted(class_map.items(), key=lambda kv: int(kv[0]))))
+
     cnn = tf.keras.models.load_model(cnn_path)
+    logger.info("CNN input=%s output=%s", cnn.input_shape, cnn.output_shape)
+
     preprocess.YOLO_MODEL_PATH = yolo_path
     preprocess._yolo_detector = None
     preprocess._yolo_mtime = 0.0
@@ -107,9 +114,10 @@ def index():
     return health()
 
 
-def decode_image(contents):
+def decode_image(contents, detailed=False):
     try:
-        with Image.open(io.BytesIO(contents), formats=("JPEG", "PNG")) as image:
+        formats = ("JPEG", "PNG", "WEBP") if detailed else ("JPEG", "PNG")
+        with Image.open(io.BytesIO(contents), formats=formats) as image:
             width, height = image.size
             if width <= 0 or height <= 0:
                 raise ValueError("Invalid dimensions")
@@ -125,28 +133,114 @@ def decode_image(contents):
     except Image.DecompressionBombError:
         raise HTTPException(status_code=413, detail="Ảnh vượt giới hạn pixel.")
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError, cv2.error):
-        raise HTTPException(status_code=400, detail="File tải lên không phải ảnh JPG/PNG hợp lệ.")
+        formats = "JPG/PNG/WebP" if detailed else "JPG/PNG"
+        raise HTTPException(status_code=400, detail=f"File tải lên không phải ảnh {formats} hợp lệ.")
 
 
-def infer(img, cnn_model, class_map):
+def encode_image(image, extension, mime):
+    ok, buffer = cv2.imencode(extension, image)
+    if not ok:
+        raise RuntimeError("Image encoding failed")
+    return f"data:image/{mime};base64,{base64.b64encode(buffer).decode('ascii')}"
+
+
+def infer(img, cnn_model, class_map, detailed=False):
     scene = img.copy()
     plates_result = []
     for p in preprocess.detect_all_plates(img):
-        cands, _, _ = preprocess.segment_characters(p["crop"])
-        if not (6 <= len(cands) <= 9):
+        cands, thresh_vis, char_vis = preprocess.segment_characters(p["crop"])
+
+        # Lưu ảnh kiểm tra để xem các ký tự đã được tách
+        from pathlib import Path
+        from uuid import uuid4
+
+        debug_dir = Path("debug_bien_so")
+        debug_dir.mkdir(exist_ok=True)
+
+        debug_id = uuid4().hex[:8]
+        cv2.imwrite(
+            str(debug_dir / f"{debug_id}_bien_lam_thang.jpg"),
+            preprocess.rectify_plate_boundary(p["crop"])
+        )
+        cv2.imwrite(str(debug_dir / f"{debug_id}_bien_goc.jpg"), p["crop"])
+        cv2.imwrite(str(debug_dir / f"{debug_id}_tach_ky_tu.jpg"), char_vis)
+        cv2.imwrite(str(debug_dir / f"{debug_id}_anh_nhi_phan.png"), thresh_vis)
+
+        print("Ảnh kiểm tra:", debug_id)
+        logger.info("bbox=%s yolo_conf=%.2f tách được %d ký tự", p["bbox"], p["conf"], len(cands))
+        if len(cands) < 4:
             continue
         crops = [c["img"] for c in cands]
         x = np.expand_dims(np.array(crops, dtype="float32") / 255.0, -1)
         probs = cnn_model.predict(x, verbose=0)
         raw_chars = [class_map[str(int(i))] for i in probs.argmax(axis=1)]
         plate_text = preprocess.post_process_vn_plate(raw_chars, cands)
+        if len(cands) < 7:
+            plate_text = plate_text + " (?)"
+        print("\n--- KIỂM TRA NHẬN DẠNG ---")
+        print("Ký tự CNN đọc:", "".join(raw_chars))
+        print("Số ký tự tách được:", len(cands))
+        print("Dòng của từng ký tự:", [c.get("row") for c in cands])
+        print("Kết quả sau xử lý:", plate_text)
+        print(
+            "Độ tin cậy từng ký tự:",
+            [round(float(p) * 100, 1) for p in probs.max(axis=1)]
+        )
         conf_score = round(float(probs.max(axis=1).mean()) * 100, 2)
         bx, by, bw, bh = p["bbox"]
         cv2.rectangle(scene, (bx, by), (bx + bw, by + bh), (0, 255, 0), 3)
-        cv2.putText(scene, plate_text, (bx, max(28, by - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
-        plates_result.append({"plate_text": plate_text, "confidence": conf_score,
-                              "bbox": {"x": bx, "y": by, "w": bw, "h": bh}})
+        # Điều chỉnh cỡ chữ theo chiều rộng khung biển số
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        thickness = 1
+        font_scale = 0.3
+
+        (text_width, text_height), baseline = cv2.getTextSize(
+            plate_text, font, font_scale, thickness
+        )
+        # Ưu tiên đặt chữ ngay phía trên khung biển
+        text_x = max(0, min(
+            bx + (bw - text_width) // 2,
+            scene.shape[1] - text_width - 4
+        ))
+        text_y = by - 4
+
+        # Nếu biển sát mép trên ảnh, đặt chữ vào trong khung
+        if text_y - text_height < 0:
+            text_y = min(scene.shape[0] - baseline - 1, by + text_height + 2)
+
+        # Nền đen giúp chữ dễ đọc hơn
+        bg_top = max(0, text_y - text_height - 2)
+        bg_bottom = min(scene.shape[0] - 1, text_y + baseline + 2)
+        bg_right = min(scene.shape[1] - 1, text_x + text_width + 4)
+
+        cv2.rectangle(
+            scene,
+            (text_x, bg_top),
+            (bg_right, bg_bottom),
+            (0, 0, 0),
+            -1
+        )
+
+        cv2.putText(
+            scene,
+            plate_text,
+            (text_x + 2, text_y),
+            font,
+            font_scale,
+            (0, 255, 0),
+            thickness,
+            cv2.LINE_AA
+        )
+        result = {"plate_text": plate_text, "confidence": conf_score,
+                  "bbox": {"x": bx, "y": by, "w": bw, "h": bh}}
+        if detailed:
+            result["crop_image_base64"] = encode_image(p["crop"], ".jpg", "jpeg")
+            result["characters"] = [
+                {"image_base64": encode_image(crop, ".png", "png"),
+                 "character": char, "confidence": round(float(conf) * 100, 2)}
+                for crop, char, conf in zip(crops, raw_chars, probs.max(axis=1))
+            ]
+        plates_result.append(result)
     ok, buffer = cv2.imencode(".jpg", scene)
     if not ok:
         raise RuntimeError("Image encoding failed")
@@ -160,6 +254,19 @@ def infer(img, cnn_model, class_map):
                                          "properties": {"file": {"type": "string", "format": "binary"}}}}
 }}})
 async def predict_license_plate(request: Request):
+    return await process_upload(request, detailed=False)
+
+
+@app.post("/api/predict-detail", description="Character labels are raw CNN classes; plate_text is postprocessed and may differ.",
+          openapi_extra={"requestBody": {"required": True, "content": {
+              "multipart/form-data": {"schema": {"type": "object", "required": ["file"],
+                  "properties": {"file": {"type": "string", "format": "binary"}}}}
+          }}})
+async def predict_detail(request: Request):
+    return await process_upload(request, detailed=True)
+
+
+async def process_upload(request: Request, detailed: bool):
     form = None
     try:
         if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
@@ -174,13 +281,14 @@ async def predict_license_plate(request: Request):
         contents = await file.read(MAX_BYTES + 1)
         if len(contents) > MAX_BYTES:
             raise HTTPException(status_code=413, detail="File vượt giới hạn 10 MB.")
-        img = await run_in_threadpool(decode_image, contents)
-        return await run_in_threadpool(infer, img, app.state.cnn, app.state.class_map)
+        img = await run_in_threadpool(decode_image, contents, detailed)
+        return await run_in_threadpool(infer, img, request.app.state.cnn, request.app.state.class_map, detailed)
     except HTTPException:
         raise
     except Exception:
-        logger.error("ALPR processing failed")
-        raise HTTPException(status_code=500, detail="Lỗi xử lý ảnh.")
+        if not detailed:
+            logger.exception("ALPR processing failed")
+        raise HTTPException(status_code=500, detail="Lỗi xử lý ảnh.") from None
     finally:
         if form is not None:
             await form.close()

@@ -11,6 +11,8 @@ datasets/
 *.jpg
 *.jpeg
 *.png
+# Kết quả đánh giá cục bộ có thể chứa biển số và tên ảnh
+reports/local/
 
 # Môi trường và tệp sinh ra
 .venv/
@@ -21,3 +23,24 @@ __pycache__/
 .coverage
 htmlcov/
 node_modules/
+# Python environment and cache
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env
+.env.*
+!.env.example
+
+# Debug files
+debug_bien_so/
+
+# Required models
+!/models/
+/models/*
+!/models/best_char_cnn.keras
+!/models/class_indices.json
+!/models/yolo_plate_detector.pt
+!/models/yolo_plate_detector_new.pt
+/models/backups/

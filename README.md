@@ -7,9 +7,9 @@
 1. Dùng Python 3.11 và tạo môi trường ảo: `python -m venv .venv`, sau đó kích hoạt môi trường.
 2. Cài phụ thuộc: `python -m pip install -r requirements.txt`. TensorFlow và Ultralytics cần môi trường tương thích; thời gian cài đặt và bộ nhớ phụ thuộc máy.
 3. Giải nén riêng ba tệp `fastapi_model/yolo_plate_detector.pt`, `fastapi_model/best_char_cnn.keras`, `fastapi_model/class_indices.json` trong `ALPR_FastAPI.zip` vào thư mục cục bộ `models/`. Không đưa model, dữ liệu hoặc ảnh người dùng vào Git. Có thể đặt biến môi trường `ALPR_MODEL_DIR` hoặc các biến `ALPR_YOLO_PATH`, `ALPR_CNN_PATH`, `ALPR_CLASS_MAP_PATH` để chọn đường dẫn khác.
-4. Chạy `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000`, rồi mở `http://127.0.0.1:8000/`. Nếu model hoặc thư viện không tải được, ứng dụng sẽ không khởi động thành công.
+4. Trên Windows, chạy `.\chay` trong PowerShell tại thư mục dự án, rồi mở `http://127.0.0.1:8000/`. Lệnh tương đương là `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000`. Nếu model hoặc thư viện không tải được, ứng dụng sẽ không khởi động thành công. Nếu server cũ đang chạy, dừng nó trước khi chạy lệnh mới.
 
-Giới hạn ảnh là 10 MiB và 20 triệu pixel; giới hạn pixel là lựa chọn ban đầu, cần xác minh trên máy demo. Không cung cấp ứng dụng trực tiếp ra Internet: cấu hình này chưa có xác thực, TLS hay kiểm soát tài nguyên cho môi trường sản xuất. Timeout ở trình duyệt không đảm bảo dừng suy luận trên máy chủ.
+Ảnh JPG, PNG hoặc WebP được hỗ trợ, giới hạn 10 MiB và 20 triệu pixel; giới hạn pixel là lựa chọn ban đầu, cần xác minh trên máy demo. Ảnh ký tự và nhãn CNN thô có thể khác kết quả biển sau hậu xử lý. Không cung cấp ứng dụng trực tiếp ra Internet: cấu hình này chưa có xác thực, TLS hay kiểm soát tài nguyên cho môi trường sản xuất. Timeout ở trình duyệt không đảm bảo dừng suy luận trên máy chủ.
 
 ## Kiểm thử
 

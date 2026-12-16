@@ -12,12 +12,13 @@ from app import main
 
 class CNN:
     def predict(self, x, verbose=0):
-        assert x.shape == (8, 28, 28, 1)
+        assert x.shape[1:] == (28, 28, 1)
         return np.tile([[0.9, 0.1]], (len(x), 1))
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(main, "load_models", lambda: (CNN(), {"0": "1", "1": "A"}))
     with TestClient(main.app) as client:
         yield client
@@ -37,9 +38,10 @@ def post(client, data):
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_results(client, monkeypatch, fmt, count):
     monkeypatch.setattr(main.preprocess, "detect_all_plates", lambda img: [
-        {"crop": img, "bbox": (1, 2, 10, 11)} for _ in range(count)])
+        {"crop": img, "bbox": (1, 2, 10, 11), "conf": 0.9} for _ in range(count)])
     monkeypatch.setattr(main.preprocess, "segment_characters", lambda crop: (
-        [{"img": np.zeros((28, 28), dtype=np.uint8), "aspect_ratio": 0.5} for _ in range(8)], None, None))
+        [{"img": np.zeros((28, 28), dtype=np.uint8), "aspect_ratio": 0.5} for _ in range(8)],
+        np.zeros(crop.shape[:2], dtype=np.uint8), crop.copy()))
     response = post(client, image_bytes(fmt))
     assert response.status_code == 200
     result = response.json()
@@ -72,10 +74,24 @@ def test_processing_error(client, monkeypatch):
     assert "secret" not in response.text
 
 
-def test_short_candidates_skipped(client, monkeypatch):
-    monkeypatch.setattr(main.preprocess, "detect_all_plates", lambda img: [{"crop": img, "bbox": (0, 0, 20, 20)}])
-    monkeypatch.setattr(main.preprocess, "segment_characters", lambda img: ([{}] * 5, None, None))
+@pytest.mark.parametrize("count", [0, 1, 2, 3])
+def test_short_candidates_skipped(client, monkeypatch, count):
+    monkeypatch.setattr(main.preprocess, "detect_all_plates", lambda img: [{"crop": img, "bbox": (0, 0, 20, 20), "conf": 0.9}])
+    monkeypatch.setattr(main.preprocess, "segment_characters", lambda img: ([{}] * count, np.zeros(img.shape[:2], dtype=np.uint8), img.copy()))
     assert post(client, image_bytes()).json()["total_plates"] == 0
+
+
+@pytest.mark.parametrize("count", [4, 5, 6, 7, 10])
+def test_current_candidate_threshold(client, monkeypatch, count):
+    monkeypatch.setattr(main.preprocess, "detect_all_plates", lambda img: [{"crop": img, "bbox": (0, 0, 20, 20), "conf": 0.9}])
+    monkeypatch.setattr(main.preprocess, "segment_characters", lambda img: ([{"img": np.zeros((28, 28), dtype=np.uint8)}] * count, np.zeros(img.shape[:2], dtype=np.uint8), img.copy()))
+    monkeypatch.setattr(main.preprocess, "post_process_vn_plate", lambda chars, candidates: ''.join(chars))
+    result = post(client, image_bytes()).json()
+    assert result["total_plates"] == 1
+    assert result["plates"][0]["plate_text"] == '1' * count + (' (?)' if count < 7 else '')
+    assert set(result) == {"total_plates", "plates", "annotated_image_base64"}
+    assert set(result["plates"][0]) == {"plate_text", "confidence", "bbox"}
+    assert post(client, image_bytes("WEBP")).status_code == 400
 
 
 def test_health(client):

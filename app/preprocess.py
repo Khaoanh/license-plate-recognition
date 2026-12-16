@@ -1,18 +1,13 @@
 import os
+import logging
 import cv2
 import numpy as np
 
+logger = logging.getLogger(__name__)
+
 IMG_SIZE = 28
-CHAR_LIST = "0123456789ABCDEFGHKLMNPRSTUVXYZ"
-
-try:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-except NameError:
-    BASE_DIR = '/content/drive/MyDrive/DoAn_CNN'
-
-YOLO_MODEL_PATH = os.path.join(BASE_DIR, 'fastapi_model', 'yolo_plate_detector.pt')
-if not os.path.exists(YOLO_MODEL_PATH):
-    YOLO_MODEL_PATH = '/content/drive/MyDrive/DoAn_CNN/fastapi_model/yolo_plate_detector.pt'
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+YOLO_MODEL_PATH = os.path.join(os.path.dirname(BASE_DIR), 'models', 'yolo_plate_detector.pt')
 
 _yolo_detector = None
 _yolo_mtime = 0.0
@@ -29,6 +24,7 @@ def get_yolo_detector():
                 _yolo_detector = YOLO(YOLO_MODEL_PATH)
                 _yolo_mtime = current_mtime
             except Exception:
+                logger.exception("Không load được YOLO")
                 _yolo_detector = False
     return _yolo_detector
 
@@ -121,7 +117,7 @@ def deskew_plate(plate_bgr):
                         if dx < 0:
                             dx, dy = -dx, -dy
                         ang = np.degrees(np.arctan2(dy, dx))
-                        if abs(ang) <= 65.0:
+                        if abs(ang) <= 25.0:
                             pair_angles.append(ang)
 
     angle = 0.0
@@ -133,9 +129,105 @@ def deskew_plate(plate_bgr):
 
     return _trim_plate_background(plate_bgr)
 
+def rectify_plate_boundary(plate_bgr):
+    """Thử tìm 4 góc biển và làm thẳng ảnh."""
+    if plate_bgr is None or plate_bgr.size == 0:
+        return plate_bgr
+
+    h, w = plate_bgr.shape[:2]
+
+    if h < 20 or w < 20:
+        return plate_bgr
+
+    gray = cv2.cvtColor(plate_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+
+    edges = cv2.Canny(gray, 50, 150)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(
+        edges,
+        cv2.RETR_LIST,
+        cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    image_area = float(w * h)
+    candidates = []
+
+    for contour in contours:
+        area = cv2.contourArea(contour)
+
+        if area < image_area * 0.30 or area > image_area * 0.98:
+            continue
+
+        perimeter = cv2.arcLength(contour, True)
+        approx = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
+
+        if len(approx) != 4 or not cv2.isContourConvex(approx):
+            continue
+
+        candidates.append((area, approx.reshape(4, 2)))
+
+    if not candidates:
+        return plate_bgr
+
+    _, points = max(candidates, key=lambda item: item[0])
+    points = points.astype("float32")
+
+    sums = points.sum(axis=1)
+    diffs = np.diff(points, axis=1).reshape(-1)
+
+    indices = [
+        np.argmin(sums),   # trên trái
+        np.argmin(diffs),  # trên phải
+        np.argmax(sums),   # dưới phải
+        np.argmax(diffs)   # dưới trái
+    ]
+
+    if len(set(indices)) != 4:
+        return plate_bgr
+
+    ordered = points[indices]
+    top_left, top_right, bottom_right, bottom_left = ordered
+
+    new_w = int(max(
+        np.linalg.norm(top_right - top_left),
+        np.linalg.norm(bottom_right - bottom_left)
+    ))
+    new_h = int(max(
+        np.linalg.norm(bottom_left - top_left),
+        np.linalg.norm(bottom_right - top_right)
+    ))
+
+    if new_w < 20 or new_h < 20:
+        return plate_bgr
+
+    ratio = new_w / float(new_h)
+    if not 0.5 <= ratio <= 5.5:
+        return plate_bgr
+
+    destination = np.array([
+        [0, 0],
+        [new_w - 1, 0],
+        [new_w - 1, new_h - 1],
+        [0, new_h - 1]
+    ], dtype="float32")
+
+    matrix = cv2.getPerspectiveTransform(ordered, destination)
+
+    rectified = cv2.warpPerspective(
+        plate_bgr,
+        matrix,
+        (new_w, new_h)
+    )
+
+    logger.info("Đã thử làm thẳng biển theo 4 góc.")
+    return rectified
 
 def enhance_blurry_plate(plate_bgr):
     """Khử nghiêng, cân bằng sáng khử bóng đổ nắp cốp và làm nét ký tự."""
+    plate_bgr = rectify_plate_boundary(plate_bgr)
     deskewed = deskew_plate(plate_bgr)
     h_d, w_d = deskewed.shape[:2]
     aspect = w_d / float(h_d + 1e-5)
@@ -197,8 +289,8 @@ def find_2d_character_clusters(enhanced_gray, return_all_clusters=False):
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(thresh, connectivity=8)
     raw_boxes = []
 
-    margin_x = max(5, int(w_img * 0.022))
-    margin_y = max(4, int(h_img * 0.035))
+    margin_x = max(2, int(w_img * 0.008))
+    margin_y = max(2, int(h_img * 0.012))
 
     for i in range(1, num_labels):
         x, y, w, h, area = stats[i]
@@ -209,10 +301,10 @@ def find_2d_character_clusters(enhanced_gray, return_all_clusters=False):
         if x <= margin_x or y <= margin_y or (x + w) >= (w_img - margin_x) or (y + h) >= (h_img - margin_y):
             continue
 
-        if ar < 0.22 and (x < w_img * 0.07 or (x + w) > w_img * 0.93):
+        if ar < 0.22 and (x < w_img * 0.02 or (x + w) > w_img * 0.98):
             continue
 
-        if (0.14 < ar < 0.98) and (0.18 < h_ratio < 0.84) and (area > 75) and (0.18 < extent < 0.86):
+        if (0.14 < ar < 0.98) and (0.18 < h_ratio < 0.84) and (area > 75) and (0.18 < extent < 0.95):
             raw_boxes.append((x, y, w, h))
 
     if not raw_boxes:
@@ -251,7 +343,7 @@ def find_2d_character_clusters(enhanced_gray, return_all_clusters=False):
             filtered = []
             for (bx, by, bw, bh) in clean_cluster:
                 if 0.75 * med_h <= bh <= 1.25 * med_h:
-                    if (bx < w_img * 0.08 or (bx + bw) > w_img * 0.92) and (bw < 0.32 * med_w):
+                    if (bx < w_img * 0.08 or (bx + bw) > w_img * 0.92) and (bw < 0.15 * med_w):
                         continue
                     filtered.append((bx, by, bw, bh))
 
@@ -275,30 +367,107 @@ def is_real_plate_region(crop_bgr):
     if np.mean(r) > np.mean(g) * 1.60 and np.mean(r) > np.mean(b) * 1.60:
         return False
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-    return float(np.std(gray)) > 26.0
+    return float(np.std(gray)) > 14.0
 
+_yolo_model_moi = None
+
+
+def get_yolo_model_moi():
+    global _yolo_model_moi
+
+    if _yolo_model_moi is None:
+        from ultralytics import YOLO
+
+        model_path = os.path.join(
+            os.path.dirname(BASE_DIR),
+            "models",
+            "yolo_plate_detector_new.pt"
+        )
+
+        if not os.path.isfile(model_path):
+            raise FileNotFoundError(f"Không tìm thấy model mới: {model_path}")
+
+        _yolo_model_moi = YOLO(model_path)
+        logger.info("Đã tải model YOLO mới: %s", model_path)
+
+    return _yolo_model_moi
 
 def detect_all_plates(vehicle_bgr, conf_thresh=0.30):
     """Sử dụng trực tiếp khung bounding box chuẩn xác từ mô hình YOLOv8 đã train."""
     h_img, w_img = vehicle_bgr.shape[:2]
     candidate_boxes = []
 
-    yolo_model = get_yolo_detector()
-    if yolo_model:
-        results = yolo_model.predict(vehicle_bgr, imgsz=1280, conf=conf_thresh, iou=0.45, verbose=False)
-        if len(results) > 0 and len(results[0].boxes) > 0:
-            boxes = results[0].boxes.xyxy.cpu().numpy()
-            confs = results[0].boxes.conf.cpu().numpy()
-            for box, conf in zip(boxes, confs):
-                x1, y1, x2, y2 = map(int, box)
-                x1, y1 = max(0, x1), max(0, y1)
-                x2, y2 = min(w_img, x2), min(h_img, y2)
-                bw, bh = x2 - x1, y2 - y1
-                ar = bw / float(bh + 1e-5)
-                if bw >= 28 and bh >= 18 and (0.50 <= ar <= 5.5):
-                    crop_cand = vehicle_bgr[y1:y2, x1:x2]
-                    if is_real_plate_region(crop_cand):
-                        candidate_boxes.append((x1, y1, bw, bh, float(conf)))
+    # Chạy cả model cũ và model mới trên cùng ảnh
+    model_cu = get_yolo_detector()
+    model_moi = get_yolo_model_moi()
+
+    if not model_cu:
+        raise RuntimeError("Không tải được model YOLO cũ.")
+
+    for yolo_model in (model_cu, model_moi):
+        results = yolo_model.predict(
+            vehicle_bgr,
+            imgsz=1280,
+            conf=conf_thresh,
+            iou=0.45,
+            verbose=False
+        )
+
+        if not results or results[0].boxes is None:
+            continue
+
+        boxes = results[0].boxes.xyxy.cpu().numpy()
+        confs = results[0].boxes.conf.cpu().numpy()
+
+        for box, conf in zip(boxes, confs):
+            x1, y1, x2, y2 = map(int, box)
+
+            x1 = max(0, x1)
+            y1 = max(0, y1)
+            x2 = min(w_img, x2)
+            y2 = min(h_img, y2)
+
+            bw = x2 - x1
+            bh = y2 - y1
+
+            if bw <= 0 or bh <= 0:
+                continue
+
+            ar = bw / float(bh)
+
+            if bw >= 20 and bh >= 12 and 0.50 <= ar <= 5.5:
+                crop_cand = vehicle_bgr[y1:y2, x1:x2]
+
+                if is_real_plate_region(crop_cand):
+                    candidate_boxes.append(
+                        (x1, y1, bw, bh, float(conf))
+                    )
+
+    # Loại những khung chồng lặp giữa hai model
+    if candidate_boxes:
+        nms_boxes = [
+            [x, y, w, h]
+            for x, y, w, h, conf in candidate_boxes
+        ]
+        nms_scores = [
+            float(conf)
+            for x, y, w, h, conf in candidate_boxes
+        ]
+
+        indices = cv2.dnn.NMSBoxes(
+            nms_boxes,
+            nms_scores,
+            score_threshold=conf_thresh,
+            nms_threshold=0.45
+        )
+
+        if len(indices) > 0:
+            indices = np.asarray(indices).flatten()
+            candidate_boxes = [
+                candidate_boxes[int(i)] for i in indices
+            ]
+        else:
+            candidate_boxes = []
 
     candidate_boxes = sorted(candidate_boxes, key=lambda b: b[0])
 
@@ -311,11 +480,7 @@ def detect_all_plates(vehicle_bgr, conf_thresh=0.30):
         })
 
     if not detected_plates:
-        detected_plates.append({
-            'crop': vehicle_bgr,
-            'bbox': (0, 0, w_img, h_img),
-            'conf': 0.50
-        })
+        logger.info("Không phát hiện được biển số hợp lệ trong ảnh.")
 
     return detected_plates
 
@@ -405,8 +570,9 @@ def segment_characters(plate_bgr):
 
         n_lbl, lbls, st, _ = cv2.connectedComponentsWithStats(char_solid, connectivity=8)
         if n_lbl > 1:
-            largest_idx = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
-            clean_char = np.where(lbls == largest_idx, 255, 0).astype(np.uint8)
+            areas = st[1:, cv2.CC_STAT_AREA]
+            keep = [i + 1 for i, a in enumerate(areas) if a >= 0.25 * areas.max()]
+            clean_char = (np.isin(lbls, keep) * 255).astype(np.uint8)
         else:
             clean_char = char_solid
 
